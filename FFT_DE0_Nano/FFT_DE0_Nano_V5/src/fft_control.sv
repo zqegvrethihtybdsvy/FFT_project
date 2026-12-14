@@ -1,59 +1,92 @@
 // FFT control unit.
-// Contains the address generation unit
-// and handles loading and output logic.
+//
+// This file manages the execution of the FFT algorithm.
+// It contains three modules:
+//
+// 1. fft_control     : Main controller. Handles loading, RAM addresses,
+//                      pipeline write delays and output selection.
+// 2. fft_agu         : Address Generation Unit. Keeps track of the FFT
+//                      stage and butterfly index.
+// 3. fft_agu_adrcalc : Computes the RAM addresses for A and B,
+//                      and the ROM address for the twiddle factor W.
+//
+// For our V4/V5 implementation:
+// - 32-point radix-2 DIT FFT.
+// - 1 physical butterfly circuit.
+// - 5 FFT stages.
+// - 16 butterfly operations per FFT stage.
+// - 2 additional pipeline drain clocks per FFT stage.
+// - 5 x (16 + 2) = 90 clock cycles per FFT.
+
 module fft_control
-  #(parameter width=16, M=5, INDEXED_OUTPUT=0)
+  #(parameter width=16, M=5, INDEXED_OUTPUT=0)  // INDEXED_OUTPUT selects how the completed FFT results are read.
+                                                // 0 = automatic sequential output (original design).
+                                                // 1 = externally selected output bin (integrated design).
+
    (input logic             clk,
-    input logic             start,
+    input logic             start,       // Start the FFT.
     input logic             reset,
-    input logic             load,
-    input logic [M-1:0]   rd_adr,
-    output logic            done,
-    output logic            rdsel,
-    output logic            we0,
-    output logic [M-1:0]  adr0a,
-    output logic [M-1:0]  adr0b,
-    output logic            we1,
-    output logic [M-1:0]  adr1a,
-    output logic [M-1:0]  adr1b,
-    output logic [M-2:0]  twiddleadr);
+    input logic             load,        // Load input samples.
+    input logic [M-1:0]     rd_adr,      // Input sample or output bin index.
+    output logic            done,        // FFT completed.
+    output logic            rdsel,       // Select the source RAM.
+    output logic            we0,         // RAM0 write enable.
+    output logic [M-1:0]    adr0a, adr0b,
+    output logic            we1,         // RAM1 write enable.
+    output logic [M-1:0]    adr1a, adr1b,
+    output logic [M-2:0]    twiddleadr); // Twiddle ROM address.
 
-   // pulsed start -> enable hold logic
-   logic                    enable;
-   always_ff @(posedge clk)
-     begin
-	if (reset || done) enable <= 0;
-        else if (start) enable <= 1;
-     end
+   // 1. Keep the FFT running after 'start'.
+   // start is a pulse, whereas enable remains high throughout the FFT computation
+   logic enable;
+   always_ff @(posedge clk) begin
+      if (reset || done) enable <= 0;
+      else if (start) enable <= 1;
+   end
 
-   // normal operation logic (generate butterfly addresses for RAM)
-   logic [M-1:0]         adrA, adrB;
-   logic                   issue0, issue1;
+   // 2. Generate the butterfly addresses and destination RAM signals.
+
+   // Addresses of the pair of samples currently being issued.
+   logic [M-1:0] adrA, adrB;
+   // Indicate which RAM will receive the results of this pair.
+   logic issue0, issue1; // = we0 and we1 in the project
+
+
+   // Instantiattion of the Address Generation Unit.
+   //
+   // It generates:
+   // - done       : FFT completion flag.
+   // - rdsel      : Source RAM selection.
+   // - issue0/1   : Destination RAM selection for a new operation.
+   // - adrA/adrB  : Two sample addresses.
+   // - twiddleadr : Address of the associated twiddle factor.
    fft_agu #(width, M) fft_agu(clk, enable, reset, load,
-                                 done, rdsel, issue0, issue1,
-                                 adrA, adrB, twiddleadr);
+                               done, rdsel, issue0, issue1,
+                               adrA, adrB, twiddleadr);
 
-   // load logic (generate bit-reversed indexes for RAM)
-   logic [M - 1:0]     adr_load; // if loading, use addr from loader to load RAM0
+   // 3. Store inputs in bit-reversed order for the DIT algorithm.
+   logic [M-1:0] adr_load;
    bit_reverse #(M) reverseaddr(rd_adr, adr_load);
 
-   // done state/output logic (counter to address ram to write out on `rd`)
-   logic [M-1:0]       out_idx;
+   // 4. Sequential output counter, used when INDEXED_OUTPUT = 0.
+   logic [M-1:0] out_idx;
    always_ff @(posedge clk)
-     if      (reset) out_idx <= 0;
-     else if (done)  out_idx <= out_idx + 1'b1;
+      if (reset) out_idx <= 0;
+      else if (done) out_idx <= out_idx + 1'b1;
 
-   // Delay the destinations through the read and multiply registers.
-   // Both drain clocks shift in zero enables while older pairs finish.
+   // 5. V4 pipeline: delay write addresses and enables by two clocks
+   // so they arrive at the same time as the butterfly results.
    logic [M-1:0] read_a_q, read_b_q;
    logic issue0_q, issue1_q;
    logic [M-1:0] write_a_q, write_b_q;
    logic write0_q, write1_q;
+
    always_ff @(posedge clk) begin
-      read_a_q  <= adrA;
+      read_a_q  <= adrA;     // First clock delay.
       read_b_q  <= adrB;
-      write_a_q <= read_a_q;
+      write_a_q <= read_a_q; // Second clock delay.
       write_b_q <= read_b_q;
+
       if (reset) begin
          issue0_q <= 0;
          issue1_q <= 0;
@@ -67,73 +100,74 @@ module fft_control
       end
    end
 
-   // The source bank reads this cycle's pair while the destination bank
-   // writes the pair issued two clocks earlier. Input loads bypass the pipeline.
+   // 6. Select the RAM addresses and enable writes.
    always_comb begin
+      // rdsel = 0: read RAM0, write RAM1.
+      // rdsel = 1: read RAM1, write RAM0.
       adr0a = rdsel ? write_a_q : adrA;
       adr0b = rdsel ? write_b_q : adrB;
       adr1a = rdsel ? adrA : write_a_q;
       adr1b = rdsel ? adrB : write_b_q;
+
       we0 = !reset && (load || write0_q);
       we1 = !reset && write1_q;
+
+      // Load input samples directly into RAM0.
       if (load) begin
          adr0a = adr_load;
          adr0b = adr_load;
       end
+
+      // Indexed output allows the ARM to select the FFT bin to read.
       if (done) begin
          adr0a = INDEXED_OUTPUT ? rd_adr : out_idx;
          adr1a = INDEXED_OUTPUT ? rd_adr : out_idx;
       end
    end
-
 endmodule // fft_control
 
 
-// address generation unit (AGU).
-// counts the fft level and butterfly index within each level
-// and generates ram addresses for each butterfly operation.
-// also handles ping-pong control based on fft level.
+// AGU (Address Generation Unit).
+// Tracks the FFT stage and butterfly index.
 module fft_agu
   #(parameter width=16, M=5)
-   (input logic            clk,
-    input logic            enable,
-    input logic            reset,
-    input logic            load,
-    output logic           done,
-    output logic           rdsel,
-    output logic           we0,
-    output logic           we1,
-    output logic [M-1:0] adrA,
-    output logic [M-1:0] adrB,
-    output logic [M-2:0] twiddleadr);
+   (input logic             clk, enable, reset, load,
+    output logic            done, rdsel, we0, we1,
+    output logic [M-1:0]    adrA, adrB,
+    output logic [M-2:0]    twiddleadr);
 
-   logic [M-1:0]         fftLevel = 0;
-   logic [M-1:0]         flyInd = 0;
-   
-   // For M=5, issue at counts 0..15 and drain at counts 16 and 17.
-   // Switch banks on the same edge that writes the final pair.
+   logic [M-1:0] fftLevel = 0; // FFT stages 0 to 4, completed at 5.
+   logic [M-1:0] flyInd = 0;   // Pair index and pipeline drain counter.
+
+   // Each stage takes 16 pairs + 2 drain clocks = 18 clocks.
    localparam [M-1:0] LAST_CYCLE = (1 << (M-1)) + 1;
+
+   // Allow the last two pairs to finish before swapping RAMs.
    wire drain = flyInd[M-1];
    wire issue = enable && !reset && !done && !drain && !load;
+
    always_ff @(posedge clk) begin
       if (reset) begin
          fftLevel <= 0;
          flyInd <= 0;
       end else if (enable && !done) begin
          if (flyInd == LAST_CYCLE) begin
-            flyInd <= 0;
-            fftLevel <= fftLevel + 1'b1;
+            flyInd <= 0;                 // Restart the pair counter.
+            fftLevel <= fftLevel + 1'b1; // Next FFT stage.
          end else begin
             flyInd <= flyInd + 1'b1;
          end
       end
    end
 
-   // sets done when we are finished with the FFT
+   // FFT complete after five stages (90 clocks).
    assign done = (fftLevel == (M));
-   fft_agu_adrcalc #(width, M) adrcalc(fftLevel, flyInd, adrA, adrB, twiddleadr);
 
-   // ping-pong logic that flips every level:
+   // Calculate the RAM and twiddle addresses.
+   fft_agu_adrcalc #(width, M) adrcalc(fftLevel, flyInd,
+                                       adrA, adrB, twiddleadr);
+
+   // Ping-pong buffering: alternate the RAM roles each FFT stage.
    assign rdsel = fftLevel[0];
    assign we0 =   fftLevel[0] & issue;
    assign we1 =  ~fftLevel[0] & issue;
@@ -141,35 +175,29 @@ module fft_agu
 endmodule // fft_agu
 
 
-// AGU address calculation unit.
-// given FFT level and butterfly index, performs the proper
-// rotations to generate the BFU input A and B addresses,
-// and the masking to generate the twiddle addresses.
+// Combinational address calculator for the radix-2 FFT.
 module fft_agu_adrcalc
   #(parameter width=16, M=5)
-   (input logic  [M-1:0] fftLevel,
-    input logic  [M-1:0] flyInd,
-    output logic [M-1:0] adrA,
-    output logic [M-1:0] adrB,
-    output logic [M-2:0] twiddleadr);
+   (input logic [M-1:0]    fftLevel, flyInd,
+    output logic [M-1:0]   adrA, adrB,
+    output logic [M-2:0]   twiddleadr);
 
-   logic [M-1:0]         tempA, tempB;
-   logic signed [M-1:0]  mask, smask; // signed for sign extension
-   
+   logic [M-1:0] tempA, tempB;
+   logic signed [M-1:0] mask, smask;
+
    always_comb begin
-      // implement the rotations with shifting:
-      //     adrA = ROTATE_{M}(2*flyInd,     fftLevel)
-      //     adrB = ROTATE_{M}(2*flyInd + 1, fftLevel)
-      tempA = flyInd << 1'd1;
-      tempB = tempA  +  1'd1;
-      adrA  = ((tempA << fftLevel) | (tempA >> (M - fftLevel)));
-      adrB  = ((tempB << fftLevel) | (tempB >> (M - fftLevel)));
+      // Generate two consecutive addresses.
+      tempA = flyInd << 1'd1; // 2 * flyInd.
+      tempB = tempA + 1'd1;   // 2 * flyInd + 1.
 
-      // replication operator to create the mask that gets shifted
-      // (mask out the last n-1-i least significant bits of flyInd)
-      mask       = {1'b1, {M-1{1'b0}} };
+      // Rotate the addresses to select butterfly pairs.
+      // Pair separation doubles each stage: 1, 2, 4, 8, 16.
+      adrA = ((tempA << fftLevel) | (tempA >> (M - fftLevel)));
+      adrB = ((tempB << fftLevel) | (tempB >> (M - fftLevel)));
+
+      // Generate a mask to select the correct twiddle ROM address.
+      mask       = {1'b1, {M-1{1'b0}}};
       smask      = mask >>> fftLevel;
       twiddleadr = smask & flyInd;
    end
-   
 endmodule // fft_agu_adrcalc

@@ -1,3 +1,9 @@
+//Defines the ARM processor hardware.
+
+
+// ARM processor that runs fft_service.s inside your FPGA
+// When the firmware says “read a sample from the mailbox”
+// or “start the FFT,” the hardware in this file executes that instruction
 module arm(	input  logic        clk, reset,
 				output logic [31:0] PCF,
 				input  logic [31:0] InstrF,
@@ -12,6 +18,7 @@ logic [1:0] ForwardAE, ForwardBE;
 logic StallF, StallD, FlushD, FlushE;
 logic Match_1E_M, Match_1E_W, Match_2E_M, Match_2E_W, Match_12D_E;
 
+// Decides what the instruction asks for. For STR, it requests an address calculation and a memory write.
 controller c(	clk, reset, InstrD[31:12], ALUFlagsE, RegSrcD, ImmSrcD,
                ALUSrcE, BranchTakenE, ALUControlE,
                MemWriteM,
@@ -19,6 +26,8 @@ controller c(	clk, reset, InstrD[31:12], ALUFlagsE, RegSrcD, ImmSrcD,
                RegWriteM, MemtoRegE, PCWrPendingF,
                FlushE);
 
+// 	Moves and processes the values.
+// It reads R0 and R1, calculates 0x600 + 8, and puts the address and data on the bus.
 datapath dp(	clk, reset,
 					RegSrcD, ImmSrcD,
 					ALUSrcE, BranchTakenE, ALUControlE,
@@ -29,6 +38,9 @@ datapath dp(	clk, reset,
 					Match_1E_M, Match_1E_W, Match_2E_M, Match_2E_W, Match_12D_E,
 					ForwardAE, ForwardBE, StallF, StallD, FlushD);
 
+
+// Keeps overlapping instructions in the correct order. 
+// For example, if the previous instruction just changed R1, it helps the store use the new value.
 hazard h(		clk, reset, Match_1E_M, Match_1E_W, Match_2E_M, Match_2E_W, Match_12D_E,
 					RegWriteM, RegWriteW, BranchTakenE, MemtoRegE, PCWrPendingF, PCSrcW,
 					ForwardAE, ForwardBE,

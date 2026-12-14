@@ -1,54 +1,51 @@
-// fft top level module.
-// the width is the bit width (e.g. if width=16, 16 real and 16 im bits).
-// M is log base 2 of N (points in the FFT). e.g. M=5 for 32-point FFT.
-// the input should be width-M to account for bit growth.
-module fft //makes all the submodules and connects them together (don't do any computation)
+//FFT Top-level module.
+// Connect the controller, two RAM banks, twiddle ROM and one butterfly.
+// M = 5 gives 32 points. Each complex word has two 16-bit components.
+module fft
   #(parameter width=16, M=5, INDEXED_OUTPUT=0)
-   (input logic                clk,    // clock
-    input logic                reset,  // reset
-    input logic                start,  // pulse once loading is complete to begin calculation.
-    input logic                load,   // when high, sample #`rd_adr` is read from `rd` to mem.
-    input logic [M - 1:0]    rd_adr, // index of the input sample.
-    input logic [2*width-1:0]  rd,     // read data in
-    output logic [2*width-1:0] wd,     // complex write data out
-    output logic               done);  // stays high when complete until `reset` pulsed.
+   (input logic                clk,
+    input logic                reset,
+    input logic                start,  // Pulse after loading all samples.
+    input logic                load,  // Store one input sample.
+    input logic [M - 1:0]    rd_adr,  // Sample index or bin index in indexed mode.
+    input logic [2*width-1:0]  rd,  // Packed input sample.
+    output logic [2*width-1:0] wd,  // Packed FFT output bin.
+    output logic               done); // Stays high until reset.
 
-   logic                       rdsel;      // read from RAM0 or RAM1
-   logic                       we0, we1;   // RAMx write enable
+   logic                       rdsel;
+   logic                       we0, we1;
    logic [M - 1:0]           adr0a, adr0b, adr1a, adr1b;
-   logic [M - 2:0]           twiddleadr; // twiddle ROM adr
+   logic [M - 2:0]           twiddleadr;
    logic [2*width-1:0]         twiddle, a, b, writea, writeb, aout, bout;
    logic [2*width-1:0]         rd0a, rd0b, rd1a, rd1b, val_in;
 
-   // load logic 
-   assign val_in = rd; // complex input data real in top 16 bits, imaginary in bottom 16 bits
-   assign writea = load ? val_in : aout; // write ram0 with input data or BFU output
+   // RAM0 accepts input samples during loading and butterfly results afterward.
+   assign val_in = rd;
+   assign writea = load ? val_in : aout;
    assign writeb = load ? val_in : bout;
 
-   // output logic
-   assign wd = M[0] ? rd1a : rd0a;     // ram holding results depends on #fftLevels
+   // An odd number of FFT stages leaves the results in RAM1 (M = 5).
+   assign wd = M[0] ? rd1a : rd0a;
 
-   // ping-pong read (BFU input) logic
+   // Read both operands from RAM0 if rdsel = 0, or RAM1 if rdsel = 1.
    assign a = rdsel ? rd1a : rd0a;
    assign b = rdsel ? rd1b : rd0b;
 
-   // submodules
    fft_twiddleROM #(width, M) twiddlerom(twiddleadr, twiddle);
-   fft_control    #(width, M, INDEXED_OUTPUT) control(clk, start, reset, load, rd_adr, done, rdsel, 
+   // The controller delays write addresses and enables to match the results.
+   fft_control    #(width, M, INDEXED_OUTPUT) control(clk, start, reset, load, rd_adr, done, rdsel,
                                         we0, adr0a, adr0b, we1, adr1a, adr1b, twiddleadr);
 
    twoport_RAM #(width, M) ram0(clk, we0, adr0a, adr0b, writea, writeb, rd0a, rd0b);
    twoport_RAM #(width, M) ram1(clk, we1, adr1a, adr1b,   aout,   bout, rd1a, rd1b);
 
+   // Reuse this one butterfly for every pair.
    fft_butterfly #(width) bgu(clk, twiddle, a, b, aout, bout);
 
-endmodule // fft
+endmodule
 
-
-// fft butterfly unit (BFU).
-// performs the butterfly operator given two samples and a
-// twiddle value.
-module fft_butterfly //computes A_out = A + W*B and B_out = A - W*B
+// Butterfly pipeline used in V4 and V5. Each _q signal holds a saved value.
+module fft_butterfly
   #(parameter width=16)
    (input logic clk,
     input logic [2*width-1:0] twiddle,
@@ -61,8 +58,8 @@ module fft_butterfly //computes A_out = A + W*B and B_out = A - W*B
    logic signed [width-1:0]    b_re_mult, b_im_mult;
    logic [2*width-1:0]         b_mult;
 
-   // Stage 1: capture the RAM pair and its matching ROM coefficient.
-   // Reset clears both pending write enables in the controller.
+   // 1. Read (registers added in V4).
+   // Save A and B from RAM and their matching W from ROM at the rising edge.
    logic [2*width-1:0] a_read_q, b_read_q, twiddle_q;
    always_ff @(posedge clk) begin
       a_read_q  <= a;
@@ -70,7 +67,8 @@ module fft_butterfly //computes A_out = A + W*B and B_out = A - W*B
       twiddle_q <= twiddle;
    end
 
-   // Stage 2: keep A aligned with the rounded complex product.
+   // 2. Multiply (registers added in V3).
+   // Compute T = W * B. At the next edge, save T and the A from the same pair.
    logic [2*width-1:0] a_q, product_q;
    complex_mult #(width) twiddle_mult(b_read_q, twiddle_q, b_mult);
    always_ff @(posedge clk) begin
@@ -78,20 +76,22 @@ module fft_butterfly //computes A_out = A + W*B and B_out = A - W*B
       product_q <= b_mult;
    end
 
-   // Stage 3: add/subtract the aligned operands and write the other bank.
+   // 3. Add and subtract. Split A and T into real (high) and imaginary (low) halves.
    assign a_re = a_q[2*width-1:width];
    assign a_im = a_q[width-1:0];
    assign b_re_mult = product_q[2*width-1:width];
    assign b_im_mult = product_q[width-1:0];
 
+   // First result = A + T.
    assign aout_re = a_re + b_re_mult;
    assign aout_im = a_im + b_im_mult;
 
+   // Second result = A - T.
    assign bout_re = a_re - b_re_mult;
    assign bout_im = a_im - b_im_mult;
 
-   // pack re and im outputs
+   // Pack both results. The destination RAM writes them on the next enabled edge.
    assign aout = {aout_re, aout_im};
    assign bout = {bout_re, bout_im};
-   
-endmodule // fft_butterfly
+
+endmodule

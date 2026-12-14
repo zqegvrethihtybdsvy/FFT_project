@@ -167,5 +167,5 @@ set_global_assignment -name SYSTEMVERILOG_FILE board/system_pll.sv
 set_global_assignment -name SYSTEMVERILOG_FILE board/fft_de0_nano.sv
 set_global_assignment -name SIGNALTAP_FILE output_files/fft_compute_5_stages.stp
 set_global_assignment -name SIGNALTAP_FILE output_files/fft_result.stp
-set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top
 set_global_assignment -name SLD_FILE db/fft_compute_5_stages_auto_stripped.stp
+set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top
